@@ -14,8 +14,10 @@ import org.springframework.stereotype.Component;
 import org.springframework.util.StringUtils;
 
 import java.math.BigDecimal;
+import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashMap;
+import java.util.List;
 import java.util.Map;
 
 /**
@@ -53,6 +55,28 @@ public class DeepSeekLlmUtil {
      */
     public static final String DEGRADE_NOTICE =
             "【AI 服务暂时不可用】大模型接口已限流或熔断，本次请求已降级处理，请稍后重试或改人工处理。";
+
+    /** 原生 Function Calling 返回的一次工具调用 */
+    public record ToolCall(String id, String name, String arguments) {
+    }
+
+    /**
+     * 原生 Function Calling 的一轮响应。
+     *
+     * content 与 toolCalls 互斥：模型要调工具时 content 通常为 null；
+     * rawToolCalls 保留原始 JSON 数组，下一轮请求必须原样回填到 assistant 消息里。
+     */
+    public record ToolChatResponse(String content, List<ToolCall> toolCalls,
+                                   String finishReason, JSONArray rawToolCalls) {
+
+        public boolean hasToolCalls() {
+            return toolCalls != null && !toolCalls.isEmpty();
+        }
+
+        public static ToolChatResponse degraded(String notice) {
+            return new ToolChatResponse(notice, List.of(), "degraded", null);
+        }
+    }
 
     /** 连接超时（毫秒）：大模型 API 首字节较慢，设 30s */
     private static final int CONNECT_TIMEOUT_MS = 30_000;
@@ -188,6 +212,74 @@ public class DeepSeekLlmUtil {
     }
 
     /**
+     * 原生 Function Calling 调用（不指定模型，使用用户/全局配置）。
+     */
+    @SentinelResource(value = LLM_RESOURCE, blockHandler = "onBlockedWithTools", fallback = "onDegradeWithTools")
+    public ToolChatResponse chatWithTools(String username,
+                                          List<Map<String, Object>> messages,
+                                          JSONArray tools) {
+        return chatWithTools(username, null, messages, tools, "auto");
+    }
+
+    /**
+     * 原生 Function Calling 调用。
+     *
+     * 与 chatAs 的区别：请求体多了 tools / tool_choice，响应里可能没有 content，
+     * 而是 message.tool_calls。messages 必须由调用方维护完整上下文（assistant tool_calls
+     * + tool 结果），不能像文本模式那样只传一段拼接后的 prompt。
+     *
+     * @param tools     工具定义，传 null/空数组表示本次禁止调用工具（用于强制收口）
+     * @param toolChoice auto / required / none；tools 为空时忽略
+     */
+    @SentinelResource(value = LLM_RESOURCE, blockHandler = "onBlockedWithTools", fallback = "onDegradeWithTools")
+    public ToolChatResponse chatWithTools(String username,
+                                          String model,
+                                          List<Map<String, Object>> messages,
+                                          JSONArray tools,
+                                          String toolChoice) {
+        LlmCredentialStore.Credential credential = credentialStore.resolve(username);
+        if (credential == null) {
+            throw new IllegalStateException(
+                    "尚未配置大模型 API Key，请先在「大模型设置」页面填写你自己的 API Key");
+        }
+        String resolvedApiUrl = StringUtils.hasText(credential.apiUrl()) ? credential.apiUrl() : apiUrl;
+        String resolvedModel = StringUtils.hasText(model)
+                ? model
+                : (StringUtils.hasText(credential.model()) ? credential.model() : defaultModel);
+        if (!StringUtils.hasText(credential.apiKey())) {
+            throw new IllegalStateException("llm.api-key 未配置，请在 application.yml、环境变量或「大模型设置」页面中设置");
+        }
+
+        String requestBody = buildToolRequestBody(resolvedModel, messages, tools, toolChoice);
+        log.debug("调用 LLM(Function Calling): provider={}, model={}, tools={}, messages={}",
+                provider, resolvedModel, tools == null ? 0 : tools.size(), messages.size());
+
+        try (HttpResponse response = HttpRequest.post(resolvedApiUrl)
+                .header("Authorization", "Bearer " + credential.apiKey())
+                .header("Content-Type", "application/json")
+                .body(requestBody)
+                .timeout(READ_TIMEOUT_MS)
+                .execute()) {
+            String body = response.body();
+            if (!response.isOk()) {
+                String errorMsg = extractErrorMessage(body);
+                log.error("LLM(Function Calling) 调用失败: status={}, body={}", response.getStatus(), body);
+                throw new RuntimeException("LLM 调用失败[" + response.getStatus() + "]: " + errorMsg);
+            }
+            ToolChatResponse parsed = parseToolResponse(body);
+            if (!parsed.hasToolCalls() && !StringUtils.hasText(parsed.content())) {
+                log.warn("LLM(Function Calling) 返回空 content 且无 tool_calls，body={}", body);
+                throw new RuntimeException("LLM 返回内容为空");
+            }
+            return parsed;
+        } catch (RuntimeException e) {
+            log.error("LLM(Function Calling) 调用异常: provider={}, model={}, error={}",
+                    provider, resolvedModel, e.getMessage());
+            throw new RuntimeException("LLM 调用异常: " + e.getMessage(), e);
+        }
+    }
+
+    /**
      * 真实发请求的核心实现：显式传入 Key / 地址 / 模型，便于全局配置与 BYOK 两种来源复用。
      */
     private String doChat(String key, String url, String model, String systemPrompt, String userPrompt) {
@@ -284,6 +376,42 @@ public class DeepSeekLlmUtil {
         return degrade(ex);
     }
 
+    public ToolChatResponse onBlockedWithTools(String username,
+                                               List<Map<String, Object>> messages,
+                                               JSONArray tools,
+                                               BlockException ex) {
+        degrade(ex);
+        return ToolChatResponse.degraded(DEGRADE_NOTICE);
+    }
+
+    public ToolChatResponse onBlockedWithTools(String username,
+                                               String model,
+                                               List<Map<String, Object>> messages,
+                                               JSONArray tools,
+                                               String toolChoice,
+                                               BlockException ex) {
+        degrade(ex);
+        return ToolChatResponse.degraded(DEGRADE_NOTICE);
+    }
+
+    public ToolChatResponse onDegradeWithTools(String username,
+                                               List<Map<String, Object>> messages,
+                                               JSONArray tools,
+                                               Throwable ex) {
+        degrade(ex);
+        return ToolChatResponse.degraded(DEGRADE_NOTICE);
+    }
+
+    public ToolChatResponse onDegradeWithTools(String username,
+                                               String model,
+                                               List<Map<String, Object>> messages,
+                                               JSONArray tools,
+                                               String toolChoice,
+                                               Throwable ex) {
+        degrade(ex);
+        return ToolChatResponse.degraded(DEGRADE_NOTICE);
+    }
+
     /** 统一记录降级原因并返回兜底文案（不抛异常，保证调用方拿到可展示的结果） */
     private String degrade(Throwable ex) {
         if (ex instanceof BlockException) {
@@ -318,6 +446,65 @@ public class DeepSeekLlmUtil {
         }
 
         return JSONUtil.toJsonStr(body);
+    }
+
+    /**
+     * 构建带 tools 的请求体。
+     *
+     * tools 为空时故意不传 tools/tool_choice，这样模型没有任何工具可调，
+     * 是"强制收口"最兼容的做法（不依赖各服务商对 tool_choice=none 的支持）。
+     */
+    private String buildToolRequestBody(String model, List<Map<String, Object>> messages,
+                                        JSONArray tools, String toolChoice) {
+        Map<String, Object> body = new HashMap<>();
+        body.put("model", model);
+        body.put("messages", messages);
+        body.put("stream", false);
+        if (tools != null && !tools.isEmpty()) {
+            body.put("tools", tools);
+            if (StringUtils.hasText(toolChoice)) {
+                body.put("tool_choice", toolChoice);
+            }
+        }
+        return JSONUtil.toJsonStr(body);
+    }
+
+    /**
+     * 解析 Function Calling 响应。
+     * 格式：{"choices":[{"message":{"content":null,"tool_calls":[{"id":"...","type":"function",
+     * "function":{"name":"...","arguments":"{...}"}}]},"finish_reason":"tool_calls"}]}
+     */
+    private ToolChatResponse parseToolResponse(String body) {
+        JSONObject json = JSONUtil.parseObj(body);
+        JSONArray choices = json.getJSONArray("choices");
+        if (choices == null || choices.isEmpty()) {
+            throw new RuntimeException("LLM 响应缺少 choices");
+        }
+        JSONObject first = choices.getJSONObject(0);
+        JSONObject message = first.getJSONObject("message");
+        if (message == null) {
+            throw new RuntimeException("LLM 响应缺少 message");
+        }
+
+        String content = message.getStr("content");
+        String finishReason = first.getStr("finish_reason");
+        JSONArray rawToolCalls = message.getJSONArray("tool_calls");
+
+        List<ToolCall> toolCalls = new ArrayList<>();
+        if (rawToolCalls != null) {
+            for (int i = 0; i < rawToolCalls.size(); i++) {
+                JSONObject raw = rawToolCalls.getJSONObject(i);
+                JSONObject function = raw.getJSONObject("function");
+                if (function == null) {
+                    continue;
+                }
+                toolCalls.add(new ToolCall(
+                        raw.getStr("id"),
+                        function.getStr("name"),
+                        function.getStr("arguments")));
+            }
+        }
+        return new ToolChatResponse(content, toolCalls, finishReason, rawToolCalls);
     }
 
     /**

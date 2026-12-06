@@ -12,8 +12,10 @@ import java.util.List;
 /**
  * 教师助手对话入参。
  *
- * history 由前端回传（服务端不存会话），保持无状态、可水平扩容；
- * 服务端只取最近几轮拼进 prompt，避免上下文无限增长。
+ * 会话模式（推荐）：先调用创建会话接口拿到 sessionId，后续只传 sessionId + 新消息，
+ * 历史和长期记忆都由服务端从 Redis / 记忆表读取，前端不再回传整段对话。
+ *
+ * 兼容模式：不传 sessionId 时仍接受 history（旧前端），但不会持久化会话。
  */
 @Data
 @Schema(description = "教师助手对话请求")
@@ -21,6 +23,9 @@ public class AgentChatRequest implements Serializable {
 
     @Serial
     private static final long serialVersionUID = 1L;
+
+    @Schema(description = "会话ID；为空时后端自动新建会话并随结果返回")
+    private String sessionId;
 
     @NotNull(message = "答卷ID不能为空")
     @Schema(description = "当前查看的答卷ID", example = "101")
@@ -30,7 +35,8 @@ public class AgentChatRequest implements Serializable {
     @Schema(description = "教师问题", example = "第15题为什么只给了8分？")
     private String message;
 
-    @Schema(description = "历史对话（可选，按时间正序）")
+    @Deprecated
+    @Schema(description = "历史对话（兼容旧前端；传了 sessionId 后不需要）")
     private List<ChatTurn> history;
 
     @Data

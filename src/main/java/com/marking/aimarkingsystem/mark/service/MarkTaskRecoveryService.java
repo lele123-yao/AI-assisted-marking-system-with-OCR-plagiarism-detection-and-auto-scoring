@@ -75,22 +75,47 @@ public class MarkTaskRecoveryService {
             throw new BusinessException("任务正在处理中，请稍后再试");
         }
 
+        int rows = resetAndPublish(task, CurrentUserUtil.usernameOrNull());
+        if (rows == 0) {
+            throw new BusinessException("任务状态已变化，请刷新后重试");
+        }
+
+        log.info("手动重试任务已重新投递: taskId={}, taskNo={}, taskType={}",
+                taskId, task.getTaskNo(), task.getTaskType());
+        return task.getTaskNo();
+    }
+
+    /**
+     * 系统级重投：供死信补偿定时任务调用（无登录上下文）。
+     *
+     * 只接受失败(3)/死信(4)状态；待消费(0)/处理中(1)交给超时扫描，
+     * 避免和正在执行的消费者重复处理。CAS 更新失败说明其他实例已处理，直接返回 false。
+     */
+    public boolean retryForSystem(Long taskId) {
+        MarkTask task = markTaskMapper.selectById(taskId);
+        if (task == null
+                || Objects.equals(task.getStatus(), 2)
+                || Objects.equals(task.getStatus(), 0)
+                || Objects.equals(task.getStatus(), 1)) {
+            return false;
+        }
+        return resetAndPublish(task, null) > 0;
+    }
+
+    /** 状态 CAS 重置为待消费并重新投递；返回更新行数，0 表示已被其他实例处理 */
+    private int resetAndPublish(MarkTask task, String llmUser) {
         int rows = markTaskMapper.update(null, Wrappers.<MarkTask>lambdaUpdate()
-                .eq(MarkTask::getId, taskId)
+                .eq(MarkTask::getId, task.getId())
                 .in(MarkTask::getStatus, 3, 4)
                 .set(MarkTask::getStatus, 0)
                 .set(MarkTask::getRetryCount, 0)
                 .set(MarkTask::getErrorMsg, null)
                 .set(MarkTask::getStartTime, null)
                 .set(MarkTask::getFinishTime, null));
-        if (rows == 0) {
-            throw new BusinessException("任务状态已变化，请刷新后重试");
+        if (rows > 0) {
+            publish(task, llmUser);
         }
-
-        publish(task, CurrentUserUtil.usernameOrNull());
-        log.info("手动重试任务已重新投递: taskId={}, taskNo={}, taskType={}",
-                taskId, task.getTaskNo(), task.getTaskType());
-        return task.getTaskNo();
+        return rows;
     }
 
     /**

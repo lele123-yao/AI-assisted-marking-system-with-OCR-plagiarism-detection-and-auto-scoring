@@ -58,6 +58,27 @@ public class SearchHistoryCasesTool implements AgentTool {
     }
 
     @Override
+    public java.util.List<String> requiredArgs() {
+        return java.util.List.of();
+    }
+
+    @Override
+    public java.util.Map<String, Object> parametersSchema() {
+        return java.util.Map.of(
+                "type", "object",
+                "properties", java.util.Map.of(
+                        "questionType", java.util.Map.of("type", "integer",
+                                "description", "题型编号（可选；提供 answerId + questionId 时可自动推导）"),
+                        "answerId", java.util.Map.of("type", "integer",
+                                "description", "当前答卷ID，用于排除本答卷（可选）"),
+                        "questionId", java.util.Map.of("type", "integer",
+                                "description", "当前题目ID，配合 answerId 推导题型（可选）"),
+                        "limit", java.util.Map.of("type", "integer",
+                                "description", "返回案例条数，默认 3（可选）")),
+                "required", java.util.List.of());
+    }
+
+    @Override
     public String execute(JSONObject input) {
         Integer questionType = input.getInt("questionType");
         Long answerId = input.getLong("answerId");

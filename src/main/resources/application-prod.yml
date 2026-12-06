@@ -1,0 +1,18 @@
+server:
+  # 在 Nginx / Railway 代理后正确识别 https、客户端 IP
+  forward-headers-strategy: framework
+  shutdown: graceful
+
+spring:
+  lifecycle:
+    timeout-per-shutdown-phase: 30s
+
+# 生产环境关闭 SQL 明细日志，避免刷屏与泄露参数
+mybatis-plus:
+  configuration:
+    log-impl: org.apache.ibatis.logging.nologging.NoLoggingImpl
+
+logging:
+  level:
+    root: INFO
+    com.marking.aimarkingsystem: INFO

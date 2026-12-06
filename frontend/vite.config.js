@@ -16,6 +16,9 @@ export default defineConfig(({ mode }) => {
     },
     server: {
       port: 5173,
+      host: '0.0.0.0',
+      // 允许 Cloudflare 临时隧道域名访问（否则 Vite 会返回 Blocked request）
+      allowedHosts: true,
       open: true,
       // 开发环境代理：前端 /api/** -> 后端 http://localhost:8080/**
       // 这样浏览器请求同源，开发阶段无需依赖后端 CORS

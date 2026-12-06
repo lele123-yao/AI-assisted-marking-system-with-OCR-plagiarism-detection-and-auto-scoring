@@ -12,6 +12,21 @@ export function chatWithAgent(data) {
   return request.post('/agent/chat', data, { timeout: 180000 })
 }
 
+/** 创建会话：后端生成唯一 sessionId，前端只保存这个 id */
+export function createAgentSession(answerId) {
+  return request.post('/agent/chat/session', null, { params: { answerId } })
+}
+
+/** 查询会话历史（刷新页面后恢复对话） */
+export function getAgentSession(sessionId) {
+  return request.get(`/agent/chat/session/${sessionId}`)
+}
+
+/** 删除会话：只清理 Redis 短期记忆，已归档的长期记忆保留 */
+export function deleteAgentSession(sessionId) {
+  return request.delete(`/agent/chat/session/${sessionId}`)
+}
+
 /** 阅卷 Agent 复核单题：返回初评、自检后的定稿与调用轨迹 */
 export function reviewQuestionByAgent(data) {
   return request.post('/agent/marking/review', data, { timeout: 180000 })

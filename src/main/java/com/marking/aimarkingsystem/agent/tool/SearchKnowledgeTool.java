@@ -55,6 +55,20 @@ public class SearchKnowledgeTool implements AgentTool {
     }
 
     @Override
+    public java.util.Map<String, Object> parametersSchema() {
+        return java.util.Map.of(
+                "type", "object",
+                "properties", java.util.Map.of(
+                        "query", java.util.Map.of("type", "string",
+                                "description", "检索关键词，例如“语文阅读理解评分标准”“议论文开头作用”"),
+                        "answerId", java.util.Map.of("type", "integer",
+                                "description", "答卷ID，用于限定课程范围（可选）"),
+                        "questionId", java.util.Map.of("type", "integer",
+                                "description", "题目ID，用于限定题型范围，需与 answerId 同时提供（可选）")),
+                "required", List.of("query"));
+    }
+
+    @Override
     public String execute(JSONObject input) {
         String query = input.getStr("query");
         Long answerId = input.getLong("answerId");

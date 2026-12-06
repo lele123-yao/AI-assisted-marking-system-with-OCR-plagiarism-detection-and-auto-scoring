@@ -2,13 +2,19 @@ package com.marking.aimarkingsystem.agent.tool;
 
 import cn.hutool.json.JSONObject;
 
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Map;
 
 /**
  * Agent 可调用工具的统一接口。
  *
  * 每个实现都注册为 Spring Bean，由 AgentToolRegistry 自动收集；
  * 新增工具只需实现本接口并加 @Component，不需要改执行器。
+ *
+ * 参数描述同时服务两种场景：
+ * - parametersSchema()：原生 Function Calling 的 JSON Schema，模型据此生成 arguments；
+ * - argumentHint()：仍保留给提示词/日志，便于排查模型传参问题。
  */
 public interface AgentTool {
 
@@ -30,6 +36,29 @@ public interface AgentTool {
      */
     default List<String> requiredArgs() {
         return List.of();
+    }
+
+    /**
+     * 原生 Function Calling 的参数 JSON Schema。
+     *
+     * 默认按 requiredArgs 推断类型（xxxId / questionType / limit 视为 integer，其余 string）；
+     * 有可选参数的工具（如 search_knowledge）请覆盖本方法，把可选字段也声明进去，
+     * 否则模型看不到可选参数，Function Calling 会退化成"只能传必填项"。
+     */
+    default Map<String, Object> parametersSchema() {
+        Map<String, Object> properties = new LinkedHashMap<>();
+        for (String arg : requiredArgs()) {
+            properties.put(arg, Map.of("type", isIntegerArg(arg) ? "integer" : "string"));
+        }
+        Map<String, Object> schema = new LinkedHashMap<>();
+        schema.put("type", "object");
+        schema.put("properties", properties);
+        schema.put("required", requiredArgs());
+        return schema;
+    }
+
+    private static boolean isIntegerArg(String name) {
+        return name.endsWith("Id") || "questionType".equals(name) || "limit".equals(name);
     }
 
     /**

@@ -2,6 +2,7 @@ package com.marking.aimarkingsystem.mark.consumer;
 
 import com.marking.aimarkingsystem.mark.entity.MarkTask;
 import com.marking.aimarkingsystem.mark.mapper.MarkTaskMapper;
+import com.marking.aimarkingsystem.mark.service.MarkTaskDeadLetterService;
 import com.rabbitmq.client.Channel;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -14,20 +15,20 @@ import java.io.IOException;
 /**
  * 死信队列消费者。
  *
- * 职责：**只打日志 + ack**，不自动重投。
+ * 职责：**落库 + 打日志 + ack**，不自动重投。
  *
- * 为什么不自动重投？
- * - 消费端失败后是 nack(requeue=false) 直接进死信，业务侧 retry_count 只记录尝试次数；
- * - 进死信的多是"毒消息"（答卷已删 / OCR 图片被覆盖 / DB 连接挂了），自动重投只会继续失败；
- * - mark_task 已经被回写为 status=4（已入死信终态）+ error_msg 里有失败原因，
- *   老师打开 mark_task 表就能看到所有死信任务，人工排查后通过
- *   POST /mark-tasks/{id}/retry 重投（MarkTaskRecoveryService）。
+ * 为什么先落库再 ack？
+ * - ack 之后消息就从 RabbitMQ 消失，如果只打日志，运维只能翻日志文件；
+ * - 落到 mark_task_dead_letter 后，可检索、可告警、可批量重投，也不影响 DLQ 的清理。
  *
- * 扩展点（后续可加）：
- * - 邮件/钉钉告警：有新消息进死信队列就通知运维/老师；
- * - 死信任务处理看板：按 error_msg 聚合失败原因，批量重投。
+ * 为什么不在消费者里直接重投？
+ * - 进死信的多是"毒消息"（答卷已删 / OCR 图片被覆盖 / DB 连接挂了），
+ *   消费失败立刻重投只会继续失败，还会形成 DLQ 循环；
+ * - 重投节奏交给 MarkTaskDeadLetterService 的定时扫描：冷却、次数上限、告警、转人工都可配。
  *
- * 已实现：超时任务补偿由 MarkTaskRecoveryService.recoverStaleTasks() 定时扫描 status=0/1 自动重投。
+ * 已实现：
+ * - 死信消息落库 + 定时告警 + 自动/人工批量重投（MarkTaskDeadLetterService）；
+ * - 卡在 status=0/1 的超时任务由 MarkTaskRecoveryService.recoverStaleTasks() 兜底。
  *
  * 注意：RabbitMQConfig 里 DLQ 没有配置 x-dead-letter-exchange，
  * 所以 DLQ 不会把消息再投递到任何交换机——这是我们故意防无限循环的设计。
@@ -38,9 +39,12 @@ public class DeadLetterConsumer {
     private static final Logger log = LoggerFactory.getLogger(DeadLetterConsumer.class);
 
     private final MarkTaskMapper markTaskMapper;
+    private final MarkTaskDeadLetterService deadLetterService;
 
-    public DeadLetterConsumer(MarkTaskMapper markTaskMapper) {
+    public DeadLetterConsumer(MarkTaskMapper markTaskMapper,
+                              MarkTaskDeadLetterService deadLetterService) {
         this.markTaskMapper = markTaskMapper;
+        this.deadLetterService = deadLetterService;
     }
 
     /**
@@ -74,7 +78,14 @@ public class DeadLetterConsumer {
                     ? messageBody.substring(0, 500) + "...(truncated)" : messageBody);
             log.error("━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━");
 
-            // ack：消息被"处理"了（仅日志），从 DLQ 清除
+            // 关键：先落库再 ack。落库失败也只记日志，不能让死信消息把消费者卡死
+            try {
+                deadLetterService.record(taskNo, task, messageBody);
+            } catch (Exception e) {
+                log.error("死信消息落库失败: taskNo={}, err={}", taskNo, e.getMessage(), e);
+            }
+
+            // ack：消息被"处理"了（落库 + 日志），从 DLQ 清除
             channel.basicAck(deliveryTag, false);
 
         } catch (Exception e) {

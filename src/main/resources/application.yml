@@ -1,5 +1,6 @@
 server:
-  port: 8080
+  # Railway / 容器平台会注入 PORT，本地不设置时回退 8080
+  port: ${PORT:8080}
 
 spring:
   application:
@@ -15,8 +16,8 @@ spring:
     # 本地密码不同时设置环境变量 DB_PASSWORD，或用 sql/reset-mysql-password.ps1 重置为 root
     password: ${DB_PASSWORD:root}
     hikari:
-      # 连接池最大/最小连接数，按需调整
-      maximum-pool-size: 10
+      # 外部托管 MySQL（Aiven/TiDB 等）通常限制连接数，默认调小
+      maximum-pool-size: ${DB_POOL_SIZE:5}
       minimum-idle: 2
       connection-timeout: 30000
 
@@ -38,6 +39,9 @@ spring:
       database: 0
       # 没有密码时留空即可
       password: ${REDIS_PASSWORD:}
+      # Upstash 等云 Redis 必须走 TLS，本地 Redis 保持 false
+      ssl:
+        enabled: ${REDIS_SSL:false}
       # 连接超时时间
       timeout: 5s
       lettuce:
@@ -61,7 +65,10 @@ spring:
     username: ${RABBITMQ_USERNAME:guest}
     password: ${RABBITMQ_PASSWORD:guest}
     # guest 账号默认只允许 localhost 连接；远程部署需在 RabbitMQ 中新建账号并授权该 vhost
-    virtual-host: /
+    virtual-host: ${RABBITMQ_VHOST:/}
+    # CloudAMQP 免费实例只开放 amqps（TLS），需要把端口设为 5671 并开启 ssl
+    ssl:
+      enabled: ${RABBITMQ_SSL:false}
     connection-timeout: 5s
     # ---- 生产者：发布确认，保证"消息确实到达交换机/队列" ----
     # correlated：异步回调确认（ConfirmCallback），消息没到交换机会收到 nack
@@ -122,6 +129,49 @@ mark:
   # 补偿扫描间隔（毫秒），默认 5 分钟；首次延迟 1 分钟
   recovery-interval-ms: ${MARK_RECOVERY_INTERVAL_MS:300000}
   recovery-initial-delay-ms: ${MARK_RECOVERY_INITIAL_DELAY_MS:60000}
+  # 死信留存与补偿：死信消费者把消息体落 mark_task_dead_letter，定时扫描负责告警/重投
+  dead-letter:
+    enabled: ${MARK_DEAD_LETTER_ENABLED:true}
+    # 扫描间隔与首次延迟（毫秒）
+    scan-interval-ms: ${MARK_DEAD_LETTER_SCAN_INTERVAL_MS:300000}
+    scan-initial-delay-ms: ${MARK_DEAD_LETTER_SCAN_INITIAL_DELAY_MS:90000}
+    # 同一任务最多自动重投次数（人工重投不受限）
+    max-retry-times: ${MARK_DEAD_LETTER_MAX_RETRY_TIMES:2}
+    # 两次自动重投之间的冷却分钟数
+    retry-backoff-minutes: ${MARK_DEAD_LETTER_RETRY_BACKOFF_MINUTES:10}
+    # 超过多少分钟未处理触发告警日志
+    alert-threshold-minutes: ${MARK_DEAD_LETTER_ALERT_THRESHOLD_MINUTES:30}
+    # 单次扫描最多处理条数
+    scan-batch-size: ${MARK_DEAD_LETTER_SCAN_BATCH_SIZE:20}
+
+# ==================== AI Agent 会话与双层记忆 ====================
+# 会话（短期记忆）存 Redis，长期记忆切片存 MySQL（agent_memory_chunk）。
+# 所有阈值都可用同名环境变量覆盖，便于按模型成本调整。
+agent:
+  # ReAct 单次任务最多工具调用轮次
+  max-steps: ${AGENT_MAX_STEPS:4}
+  session:
+    # 会话 TTL（小时），每次写入滑动续期
+    ttl-hours: ${AGENT_SESSION_TTL_HOURS:24}
+    # Redis 单会话最多保留的消息条数，超出由 LTRIM 裁剪
+    max-messages: ${AGENT_SESSION_MAX_MESSAGES:40}
+    # 拼进 prompt 的最近轮数；同时也是长期记忆的"保留窗口"
+    recent-turns: ${AGENT_SESSION_RECENT_TURNS:5}
+  memory:
+    # 会话消息总数达到该值后才允许归档
+    min-messages: ${AGENT_MEMORY_MIN_MESSAGES:10}
+    # 距离上次归档至少新增多少条消息才再次归档
+    consolidate-gap: ${AGENT_MEMORY_CONSOLIDATE_GAP:6}
+    # 待归档文本总长度阈值，短对话直接放行，不调用模型
+    min-chars: ${AGENT_MEMORY_MIN_CHARS:200}
+    # 语义切片目标长度（字）
+    chunk-target: ${AGENT_MEMORY_CHUNK_TARGET:300}
+    # 语义切片硬上限（字），超过必须先封口
+    chunk-max: ${AGENT_MEMORY_CHUNK_MAX:500}
+    # 召回切片数
+    recall-top-k: ${AGENT_MEMORY_RECALL_TOP_K:3}
+    # embedding 召回的最低余弦相似度
+    min-similarity: ${AGENT_MEMORY_MIN_SIMILARITY:0.2}
 
 # ==================== LLM（模块4：AI阅卷 / OCR后处理 / Prompt模板） ====================
 # 当前默认使用 DeepSeek 官方 API，后续若接入智谱/通义等，只需调整 provider 标识与 api-url，
@@ -130,12 +180,11 @@ llm:
   # 厂商标识：deepseek / zhipu / qwen...，仅作日志与异常区分，不影响逻辑
   provider: deepseek
   # API 端点：DeepSeek Chat Completions 标准地址
-  api-url: https://api.deepseek.com/chat/completions
+  api-url: ${LLM_API_URL:https://api.deepseek.com/chat/completions}
   # 默认模型名：deepseek-chat（V3），可按需换 deepseek-reasoner（R1 推理模型）
-  model: deepseek-chat
-  # API Key：**生产环境务必用环境变量覆盖，示例：-Dllm.api-key=${DEEPSEEK_API_KEY}**
-  # 提交到 Git 前请清空或替换为空字符串；本地开发用占位值（不真实调用时没问题）
-  api-key:
+  model: ${LLM_MODEL:deepseek-chat}
+  # API Key：生产环境用环境变量 LLM_API_KEY 注入，不要提交到仓库
+  api-key: ${LLM_API_KEY:}
 
 # ==================== JWT ====================
 jwt:
@@ -182,7 +231,8 @@ minio:
 # 由后端 /files/** 直出，前端拿到的地址为 /api/files/xxx，无需改任何页面。
 storage:
   fallback-to-local: true
-  local-dir: ./data/uploads
+  # 容器部署时用环境变量指到持久卷，例如 /app/data/uploads
+  local-dir: ${STORAGE_LOCAL_DIR:./data/uploads}
   local-url-prefix: /api/files
 
 # ==================== Sentinel（MQ 消费限流 + 大模型熔断） ====================

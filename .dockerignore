@@ -1,0 +1,19 @@
+# 构建产物与本地数据不进镜像，减小体积、避免把本机配置带上去
+target/
+frontend/node_modules/
+frontend/dist/
+.git/
+.idea/
+.trae/
+.trae-html-share-packages/
+.screenshots/
+logs/
+data/
+docs/
+specs/
+*.log
+build_stage*.log
+debug.log
+agent-*-interview-*.html
+resume-and-interview-full-guide.html
+software-design-deep-dive.html

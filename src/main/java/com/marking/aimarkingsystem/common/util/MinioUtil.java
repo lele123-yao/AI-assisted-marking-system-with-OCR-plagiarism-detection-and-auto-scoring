@@ -73,7 +73,6 @@ public class MinioUtil {
     /** 本地回退存储目录（MinIO 不可用时落盘到这里） */
     @Value("${storage.local-dir:./data/uploads}")
     private String localDir;
-
     /** 本地文件的访问前缀，默认走 /api/files，前端无需额外配置 */
     @Value("${storage.local-url-prefix:/api/files}")
     private String localUrlPrefix;
@@ -92,6 +91,12 @@ public class MinioUtil {
 
     @PostConstruct
     public void init() {
+        // 未配置 MinIO（如 Railway 单容器部署）时直接走本地磁盘，避免 endpoint 为空导致启动失败
+        if (!StringUtils.hasText(endpoint)) {
+            this.localMode = true;
+            log.warn("未配置 minio.endpoint，文件将存储到本地目录: {}", localDir);
+            return;
+        }
         this.client = MinioClient.builder()
                 .endpoint(endpoint)
                 .credentials(accessKey, secretKey)

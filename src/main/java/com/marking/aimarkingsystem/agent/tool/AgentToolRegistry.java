@@ -1,5 +1,6 @@
 package com.marking.aimarkingsystem.agent.tool;
 
+import cn.hutool.json.JSONArray;
 import cn.hutool.json.JSONObject;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -68,7 +69,7 @@ public class AgentToolRegistry {
         }
     }
 
-    /** 生成系统提示词里的工具清单 */
+    /** 生成系统提示词里的工具清单（保留给提示词展示与排查，不再承担协议作用） */
     public String describe() {
         StringBuilder sb = new StringBuilder();
         for (AgentTool tool : tools.values()) {
@@ -76,6 +77,28 @@ public class AgentToolRegistry {
                     .append("；参数：").append(tool.argumentHint()).append("\n");
         }
         return sb.toString();
+    }
+
+    /**
+     * 生成原生 Function Calling 的 tools 定义（OpenAI / DeepSeek 兼容格式）。
+     *
+     * 结构：
+     * [{"type":"function","function":{"name":...,"description":...,"parameters":{JSON Schema}}}]
+     *
+     * 工具名仍是白名单：模型只能调用这里出现过的工具，执行前 registry.execute 再做一次校验。
+     */
+    public JSONArray toolDefinitions() {
+        JSONArray definitions = new JSONArray();
+        for (AgentTool tool : tools.values()) {
+            JSONObject function = new JSONObject();
+            function.set("name", tool.name());
+            function.set("description", tool.description());
+            function.set("parameters", tool.parametersSchema());
+            definitions.add(new JSONObject()
+                    .set("type", "function")
+                    .set("function", function));
+        }
+        return definitions;
     }
 
     public boolean contains(String name) {

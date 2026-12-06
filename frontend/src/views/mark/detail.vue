@@ -5,7 +5,7 @@ import { getMarkingTaskDetail } from '@/api/mark'
 import { listQuestionsByPaper } from '@/api/question'
 import PageHero from '@/components/PageHero.vue'
 import StatCards from '@/components/StatCards.vue'
-import { chatWithAgent, reviewQuestionByAgent } from '@/api/agent'
+import { chatWithAgent, createAgentSession, deleteAgentSession, reviewQuestionByAgent } from '@/api/agent'
 import {
   QUESTION_TYPE,
   MARKING_STATUS,
@@ -26,6 +26,8 @@ const chatVisible = ref(false)
 const chatLoading = ref(false)
 const chatInput = ref('')
 const chatMessages = ref([])
+// 会话ID：前端只保存这个 id，历史与长期记忆都由服务端读取
+const chatSessionId = ref('')
 
 // ==================== 阅卷 Agent 复核 ====================
 const reviewVisible = ref(false)
@@ -93,9 +95,14 @@ const aiPending = computed(
 
 onMounted(load)
 
-/** 打开 AI 助教抽屉，首次进入给一句引导 */
-function openChat() {
+/** 打开 AI 助教抽屉，首次进入创建会话并给一句引导 */
+async function openChat() {
   chatVisible.value = true
+  try {
+    await ensureChatSession()
+  } catch (e) {
+    // 会话创建失败不阻塞入口，发送时还会再尝试一次
+  }
   if (!chatMessages.value.length) {
     chatMessages.value.push({
       role: 'assistant',
@@ -104,7 +111,32 @@ function openChat() {
   }
 }
 
-/** 发送问题：把最近 6 轮对话回传给后端，服务端不存会话 */
+/** 懒创建会话：已有 sessionId 直接复用，避免每次打开抽屉都新建 */
+async function ensureChatSession() {
+  if (chatSessionId.value) {
+    return chatSessionId.value
+  }
+  const sessionId = await createAgentSession(Number(route.params.id))
+  chatSessionId.value = sessionId || ''
+  return chatSessionId.value
+}
+
+/** 新会话：清空 Redis 短期记忆并重新创建，不影响已归档的长期记忆 */
+async function resetChat() {
+  const oldSessionId = chatSessionId.value
+  chatSessionId.value = ''
+  chatMessages.value = []
+  if (oldSessionId) {
+    try {
+      await deleteAgentSession(oldSessionId)
+    } catch (e) {
+      // 会话已过期时删除会失败，忽略即可
+    }
+  }
+  await openChat()
+}
+
+/** 发送问题：只传 sessionId + 新消息，不再回传整段历史 */
 async function sendChat() {
   const text = chatInput.value.trim()
   if (!text || chatLoading.value) {
@@ -114,15 +146,15 @@ async function sendChat() {
   chatInput.value = ''
   chatLoading.value = true
   try {
-    const history = chatMessages.value
-      .slice(0, -1)
-      .slice(-6)
-      .map((item) => ({ role: item.role, content: item.content }))
+    const sessionId = await ensureChatSession()
     const res = await chatWithAgent({
       answerId: Number(route.params.id),
       message: text,
-      history
+      sessionId
     })
+    if (res?.sessionId) {
+      chatSessionId.value = res.sessionId
+    }
     chatMessages.value.push({
       role: 'assistant',
       content: res?.reply || '（Agent 没有返回内容）',
@@ -279,7 +311,13 @@ async function reviewRow(row) {
     </el-card>
 
     <!-- AI 助教：带当前答卷上下文的多轮对话 -->
-    <el-drawer v-model="chatVisible" title="AI 助教" size="440px">
+    <el-drawer v-model="chatVisible" size="440px">
+      <template #header>
+        <div style="display: flex; align-items: center; justify-content: space-between; width: 100%">
+          <span>AI 助教</span>
+          <el-button link type="primary" size="small" @click="resetChat">新会话</el-button>
+        </div>
+      </template>
       <div class="chat-body">
         <div
           v-for="(message, index) in chatMessages"

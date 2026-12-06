@@ -5,6 +5,8 @@ import cn.hutool.json.JSONObject;
 import cn.hutool.json.JSONUtil;
 import com.marking.aimarkingsystem.agent.tool.AgentToolRegistry;
 import com.marking.aimarkingsystem.common.util.DeepSeekLlmUtil;
+import com.marking.aimarkingsystem.common.util.DeepSeekLlmUtil.ToolCall;
+import com.marking.aimarkingsystem.common.util.DeepSeekLlmUtil.ToolChatResponse;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Value;
@@ -12,40 +14,41 @@ import org.springframework.stereotype.Component;
 import org.springframework.util.StringUtils;
 
 import java.util.ArrayList;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Map;
 
 /**
- * 手写 ReAct 执行器（不依赖 Spring AI）。
+ * 基于原生 Function Calling 的 Agent 执行器。
  *
- * 循环：Thought -> Action(工具调用) -> Observation -> 再思考，直到模型给出 finalAnswer。
+ * 循环：
+ * 1. 带 tools 调用模型（tool_choice=auto）；
+ * 2. 模型返回 tool_calls → 按 id/name/arguments 逐个执行本地工具；
+ * 3. 把 assistant(tool_calls) 与 tool(tool_call_id + Observation) 原样追加进 messages；
+ * 4. 模型不再调用工具、返回普通 content 时，作为最终答案收口。
  *
- * 为什么不用框架：
- * - 项目已有 DeepSeekLlmUtil，直接复用即可，不引入新的版本兼容风险；
- * - 循环、JSON 协议、最大轮次、异常兜底全部可见，面试时能讲清每一步；
- * - 以后要接别的模型，只改 DeepSeekLlmUtil，本类不动。
+ * 与旧的"文本 JSON 协议"相比：
+ * - 工具协议由 API 约束，模型不再输出 {"action":...} 文本，减少解析失败；
+ * - 支持一轮返回多个 tool_calls（并行调用），逐个执行后统一回填；
+ * - 收口时不再传 tools，模型只能输出 content，不依赖 tool_choice=none 的兼容性。
  *
- * 与模型约定的输出协议（严格 JSON，二选一）：
- * <pre>
- * {"thought":"...", "action":"工具名", "actionInput":{...}}
- * {"thought":"...", "finalAnswer":"最终回答"}          // 或对象，评分类 Agent 用对象
- * </pre>
- *
- * 四道刹车（防止模型死循环、烧 token）：
+ * 四道刹车保持不变：
  * 1. 最大轮次 agent.max-steps（默认 4），到点强制收口；
- * 2. 连续两轮调用"同一工具 + 同一参数"直接终止，避免模型原地重试；
- * 3. Observation 回填前截断到 4000 字符，防止上下文被一份长答卷撑爆；
- * 4. 解析失败/没有 action 时按自然语言收口，保证循环一定能结束。
- *
- * 轨迹：传入 AgentTraceContext 时，每轮 Thought/Action/Observation 与最终结论都会落库；
- * 不传时（单测、脚本）照常运行，只是不持久化。
+ * 2. 连续两轮调用完全相同的工具与参数 → 直接终止并强制回答；
+ * 3. Observation 回填前截断到 4000 字符，防止一份长答卷撑爆上下文；
+ * 4. 降级文案/空响应有兜底，保证接口一定返回可展示结果。
  */
 @Component
 public class ReActAgentExecutor {
 
     private static final Logger log = LoggerFactory.getLogger(ReActAgentExecutor.class);
 
-    /** 观察结果回填到 prompt 时的最大长度，防止一次工具返回撑爆上下文 */
+    /** 观察结果回填到 messages 时的最大长度，防止一次工具返回撑爆上下文 */
     private static final int MAX_OBSERVATION_LENGTH = 4000;
+
+    /** 模型既没有 content 也没有 tool_calls 时的兜底回答 */
+    private static final String EMPTY_RESPONSE_ANSWER =
+            "抱歉，AI 返回的内容格式异常，本次已终止。请重试或换一种问法。";
 
     private final DeepSeekLlmUtil llmUtil;
 
@@ -68,7 +71,7 @@ public class ReActAgentExecutor {
      * 执行一次 Agent 任务。
      *
      * @param username     当前登录用户名（BYOK：用本人 Key）
-     * @param systemPrompt 角色 + 工具清单 + 输出协议
+     * @param systemPrompt 角色与约束（工具清单由 tools 参数直接提供给模型）
      * @param userPrompt   任务描述
      * @param registry     本次可用的工具集合
      * @param trace        轨迹上下文，可为 null；不为 null 时逐步落库
@@ -81,81 +84,104 @@ public class ReActAgentExecutor {
                            AgentTraceContext trace,
                            int attempt) {
         long start = System.currentTimeMillis();
-        StringBuilder transcript = new StringBuilder(userPrompt);
         List<AgentStep> steps = new ArrayList<>();
+        List<Map<String, Object>> messages = new ArrayList<>();
+        if (StringUtils.hasText(systemPrompt)) {
+            messages.add(message("system", systemPrompt));
+        }
+        messages.add(message("user", userPrompt));
 
-        // 上一轮的"工具名 + 参数"指纹，用于识别原地重试
-        String lastCallKey = null;
+        JSONArray tools = registry.toolDefinitions();
+        String lastRoundSignature = null;
 
         for (int round = 1; round <= maxSteps; round++) {
-            String raw = llmUtil.chatAs(username, systemPrompt, transcript.toString());
-            JSONObject decision = parseDecision(raw);
+            ToolChatResponse response = llmUtil.chatWithTools(username, messages, tools);
 
-            // 模型直接输出自然语言：按最终回答处理，接口不报错
-            if (decision == null) {
-                return finish(raw.trim(), steps, trace, attempt, start, true);
+            if (isDegraded(response)) {
+                log.warn("Agent 调用被限流/熔断降级: attempt={}, round={}", attempt, round);
+                return finish(response.content(), steps, trace, attempt, start, false);
             }
 
-            String finalAnswer = stringify(decision.get("finalAnswer"));
-            if (StringUtils.hasText(finalAnswer)) {
-                return finish(finalAnswer.trim(), steps, trace, attempt, start, true);
+            // 没有工具调用：content 即最终答案
+            if (!response.hasToolCalls()) {
+                String answer = StringUtils.hasText(response.content())
+                        ? response.content().trim()
+                        : EMPTY_RESPONSE_ANSWER;
+                return finish(answer, steps, trace, attempt, start,
+                        !EMPTY_RESPONSE_ANSWER.equals(answer));
             }
 
-            String toolName = decision.getStr("action");
-            if (!StringUtils.hasText(toolName)) {
-                // 没有 action 也没有 finalAnswer：把原文当回答，避免空转
-                return finish(raw.trim(), steps, trace, attempt, start, true);
+            // 关键：把 assistant 的 tool_calls 原样回填，否则下一轮模型会丢失"自己调过什么"
+            String thought = response.content() == null ? "" : response.content();
+            Map<String, Object> assistant = new LinkedHashMap<>();
+            assistant.put("role", "assistant");
+            assistant.put("content", thought);
+            assistant.put("tool_calls", response.rawToolCalls());
+            messages.add(assistant);
+
+            String roundSignature = signature(response.toolCalls());
+            if (roundSignature.equals(lastRoundSignature)) {
+                log.warn("Agent 连续两轮调用相同工具与参数，终止循环: signature={}",
+                        truncate(roundSignature, 500));
+                messages.add(message("user",
+                        "检测到你连续两轮调用同一工具且参数相同，工具循环已终止。"
+                                + "请立即基于已有信息给出最终回答，不要再调用工具。"));
+                return forceFinal(username, messages, steps, trace, attempt, start, false);
             }
+            lastRoundSignature = roundSignature;
 
-            JSONObject input = toInput(decision.get("actionInput"));
-            String callKey = toolName + "|" + input;
+            for (ToolCall call : response.toolCalls()) {
+                JSONObject input = parseArguments(call.arguments());
+                String observation;
+                if (input == null) {
+                    observation = "参数错误：arguments 不是合法 JSON，请按工具参数 Schema 重新调用。原始参数："
+                            + truncate(call.arguments(), 500);
+                } else {
+                    observation = registry.execute(call.name(), input);
+                }
+                String inputText = input == null ? call.arguments() : input.toString();
+                AgentStep step = new AgentStep(round, truncate(thought, 500), call.name(), inputText,
+                        truncate(observation, MAX_OBSERVATION_LENGTH));
+                steps.add(step);
+                if (trace != null) {
+                    trace.step(attempt, round, step);
+                }
+                log.info("Agent 第{}轮工具调用: tool={}, observation.len={}",
+                        round, call.name(), observation.length());
 
-            // 连续两轮同一工具 + 同一参数：模型在原地打转，直接收口
-            if (callKey.equals(lastCallKey)) {
-                log.warn("Agent 连续两轮调用相同工具与参数，终止循环: tool={}, input={}", toolName, input);
-                transcript.append("\n\n检测到你连续两轮调用同一工具且参数相同，工具循环已终止。")
-                        .append("请立即基于已有信息输出 finalAnswer，不要再调用工具。");
-                return forceFinal(username, systemPrompt, transcript, steps, trace, attempt, start, false);
+                Map<String, Object> toolMessage = new LinkedHashMap<>();
+                toolMessage.put("role", "tool");
+                toolMessage.put("tool_call_id", call.id());
+                toolMessage.put("content", truncate(observation, MAX_OBSERVATION_LENGTH));
+                messages.add(toolMessage);
             }
-            lastCallKey = callKey;
-
-            String thought = decision.getStr("thought", "");
-            String observation = registry.execute(toolName, input);
-            AgentStep step = new AgentStep(round, thought, toolName, input.toString(), observation);
-            steps.add(step);
-            if (trace != null) {
-                trace.step(attempt, round, step);
-            }
-            log.info("Agent 第{}轮工具调用: tool={}, observation.len={}",
-                    round, toolName, observation.length());
-
-            transcript.append("\n\n[第").append(round).append("轮工具调用]\n")
-                    .append("调用工具：").append(toolName)
-                    .append("\n参数：").append(input)
-                    .append("\nObservation：").append(truncate(observation, MAX_OBSERVATION_LENGTH))
-                    .append("\n请继续：需要补充信息就继续调用工具（每次只调用一个），信息足够就输出 finalAnswer。");
         }
 
-        // 达到最大轮次，强制收口
-        transcript.append("\n\n已达到最大工具调用轮次，请直接输出 finalAnswer，不要再调用工具。");
-        return forceFinal(username, systemPrompt, transcript, steps, trace, attempt, start, true);
+        // 达到最大轮次：追加一条指令，并在不带 tools 的请求里强制收口
+        messages.add(message("user",
+                "已达到最大工具调用轮次，请直接基于已有信息给出最终回答，不要再调用工具。"));
+        return forceFinal(username, messages, steps, trace, attempt, start, true);
     }
 
     // ==================== 收口 ====================
 
     /**
-     * 强制收口：再调一次模型，只允许输出 finalAnswer。
+     * 强制收口：不传 tools 再调一次模型，模型没有工具可调，只能返回 content。
      *
-     * 即使模型仍然不听话，也把原文当答案返回，保证接口一定有结果。
+     * 比 tool_choice=none 更兼容——部分 OpenAI 兼容服务商并不支持该取值。
      */
-    private AgentResult forceFinal(String username, String systemPrompt, StringBuilder transcript,
-                                   List<AgentStep> steps, AgentTraceContext trace, int attempt,
-                                   long start, boolean success) {
-        String raw = llmUtil.chatAs(username, systemPrompt, transcript.toString());
-        JSONObject decision = parseDecision(raw);
-        String answer = decision == null ? null : stringify(decision.get("finalAnswer"));
+    private AgentResult forceFinal(String username, List<Map<String, Object>> messages,
+                                   List<AgentStep> steps, AgentTraceContext trace,
+                                   int attempt, long start, boolean success) {
+        ToolChatResponse response = llmUtil.chatWithTools(username, messages, null);
+        String answer = response.content();
+        if (isDegraded(response)) {
+            answer = DeepSeekLlmUtil.DEGRADE_NOTICE;
+            success = false;
+        }
         if (!StringUtils.hasText(answer)) {
-            answer = raw;
+            answer = EMPTY_RESPONSE_ANSWER;
+            success = false;
         }
         return finish(answer.trim(), steps, trace, attempt, start, success);
     }
@@ -168,54 +194,43 @@ public class ReActAgentExecutor {
         return new AgentResult(answer, steps);
     }
 
-    // ==================== 解析与容错 ====================
+    // ==================== 工具参数与循环保护 ====================
 
-    /** 从模型输出里截取 JSON；解析失败返回 null，交给调用方按自然语言处理 */
-    private JSONObject parseDecision(String raw) {
-        if (!StringUtils.hasText(raw)) {
-            return null;
-        }
-        String text = raw.replace("```json", "").replace("```", "").trim();
-        int start = text.indexOf('{');
-        int end = text.lastIndexOf('}');
-        if (start < 0 || end <= start) {
-            return null;
+    /** tool_calls 的 arguments 是 JSON 字符串；解析失败返回 null，由调用方回喂错误信息让模型自纠 */
+    private JSONObject parseArguments(String arguments) {
+        if (!StringUtils.hasText(arguments)) {
+            return new JSONObject();
         }
         try {
-            return JSONUtil.parseObj(text.substring(start, end + 1));
+            return JSONUtil.parseObj(arguments);
         } catch (Exception e) {
-            log.debug("Agent 输出不是合法 JSON，按自然语言处理: {}", e.getMessage());
+            log.warn("Agent 工具参数不是合法 JSON: {}", truncate(arguments, 500));
             return null;
         }
     }
 
-    /** finalAnswer 支持字符串或对象：对象直接序列化，方便评分类 Agent 返回结构化结果 */
-    private String stringify(Object value) {
-        if (value == null) {
-            return null;
+    /** 一轮内所有工具调用的指纹，用于识别"原地打转" */
+    private String signature(List<ToolCall> calls) {
+        StringBuilder sb = new StringBuilder();
+        for (ToolCall call : calls) {
+            if (sb.length() > 0) {
+                sb.append(';');
+            }
+            sb.append(call.name()).append('|').append(call.arguments());
         }
-        if (value instanceof CharSequence text) {
-            return text.toString();
-        }
-        if (value instanceof JSONObject || value instanceof JSONArray) {
-            return JSONUtil.toJsonStr(value);
-        }
-        return String.valueOf(value);
+        return sb.toString();
     }
 
-    /** actionInput 可能是对象，也可能是模型序列化后的字符串 */
-    private JSONObject toInput(Object value) {
-        if (value == null) {
-            return new JSONObject();
-        }
-        if (value instanceof JSONObject json) {
-            return json;
-        }
-        try {
-            return JSONUtil.parseObj(value.toString());
-        } catch (Exception e) {
-            return new JSONObject();
-        }
+    private boolean isDegraded(ToolChatResponse response) {
+        return !response.hasToolCalls()
+                && DeepSeekLlmUtil.isDegradeNotice(response.content());
+    }
+
+    private Map<String, Object> message(String role, String content) {
+        Map<String, Object> message = new LinkedHashMap<>();
+        message.put("role", role);
+        message.put("content", content);
+        return message;
     }
 
     private String truncate(String text, int maxLength) {

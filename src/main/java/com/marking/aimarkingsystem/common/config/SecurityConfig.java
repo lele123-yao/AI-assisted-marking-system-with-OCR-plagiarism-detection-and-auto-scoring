@@ -55,6 +55,8 @@ public class SecurityConfig {
             "/favicon.ico",
             // 错误转发
             "/error",
+            // 容器平台健康检查
+            "/health",
             // WebSocket 握手：浏览器无法在 WS 请求中携带 Authorization 头，
             // 因此这里放行握手路径，由 JwtHandshakeInterceptor 在握手阶段校验 query 中的 token
             "/ws/**",

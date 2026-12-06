@@ -9,6 +9,8 @@ import com.marking.aimarkingsystem.agent.service.AgentTraceService;
 import com.marking.aimarkingsystem.agent.service.KnowledgeBaseService;
 import com.marking.aimarkingsystem.agent.service.MarkingReviewAgentService;
 import com.marking.aimarkingsystem.agent.service.TeacherAssistantAgentService;
+import com.marking.aimarkingsystem.agent.session.AgentSessionService;
+import com.marking.aimarkingsystem.agent.session.ChatMessage;
 import com.marking.aimarkingsystem.agent.vo.AgentChatVO;
 import com.marking.aimarkingsystem.agent.vo.AgentReviewVO;
 import com.marking.aimarkingsystem.common.annotation.RateLimit;
@@ -55,15 +57,18 @@ public class AgentController {
     private final TeacherAssistantAgentService teacherAssistantAgentService;
     private final KnowledgeBaseService knowledgeBaseService;
     private final AgentTraceService traceService;
+    private final AgentSessionService sessionService;
 
     public AgentController(MarkingReviewAgentService markingReviewAgentService,
                            TeacherAssistantAgentService teacherAssistantAgentService,
                            KnowledgeBaseService knowledgeBaseService,
-                           AgentTraceService traceService) {
+                           AgentTraceService traceService,
+                           AgentSessionService sessionService) {
         this.markingReviewAgentService = markingReviewAgentService;
         this.teacherAssistantAgentService = teacherAssistantAgentService;
         this.knowledgeBaseService = knowledgeBaseService;
         this.traceService = traceService;
+        this.sessionService = sessionService;
     }
 
     @Operation(summary = "阅卷 Agent 复核单题",
@@ -79,13 +84,42 @@ public class AgentController {
     }
 
     @Operation(summary = "教师助手对话",
-            description = "带当前答卷上下文的多轮问答；Agent 会按需查询答卷、题目或知识库，并返回调用轨迹")
+            description = "带当前答卷上下文的多轮问答；Agent 会按需查询答卷、题目或知识库，并返回调用轨迹。"
+                    + "首次可不传 sessionId，后端自动创建并随结果返回；后续只传 sessionId + message")
     @RequiresPermission({"ROLE_TEACHER", "ROLE_ADMIN"})
     @RateLimit(key = "agent:chat", limit = 20, windowSeconds = 60,
             message = "AI 助教调用过于频繁，请稍后再试")
     @PostMapping("/chat")
     public Result<AgentChatVO> chat(@Valid @RequestBody AgentChatRequest request) {
         return Result.success(teacherAssistantAgentService.chat(request, currentUsername()));
+    }
+
+    @Operation(summary = "创建教师助手会话",
+            description = "后端生成唯一 sessionId，会话数据存 Redis（默认 24h 过期），前端只保存该 id")
+    @RequiresPermission({"ROLE_TEACHER", "ROLE_ADMIN"})
+    @PostMapping("/chat/session")
+    public Result<String> createChatSession(
+            @Parameter(description = "当前答卷ID") @RequestParam Long answerId) {
+        return Result.success(sessionService.create(currentUsername(), answerId).sessionId());
+    }
+
+    @Operation(summary = "查询会话历史",
+            description = "按 sessionId 返回 Redis 中的最近消息，用于刷新页面后恢复对话")
+    @RequiresPermission({"ROLE_TEACHER", "ROLE_ADMIN"})
+    @GetMapping("/chat/session/{sessionId}")
+    public Result<List<ChatMessage>> chatHistory(@PathVariable String sessionId) {
+        AgentSessionService.SessionInfo session =
+                sessionService.requireOwned(sessionId, currentUsername(), null);
+        return Result.success(sessionService.history(session.sessionId()));
+    }
+
+    @Operation(summary = "删除会话", description = "清理 Redis 中的会话元信息与消息，不影响已归档的长期记忆")
+    @RequiresPermission({"ROLE_TEACHER", "ROLE_ADMIN"})
+    @DeleteMapping("/chat/session/{sessionId}")
+    public Result<Void> deleteChatSession(@PathVariable String sessionId) {
+        sessionService.requireOwned(sessionId, currentUsername(), null);
+        sessionService.delete(sessionId);
+        return Result.success("会话已删除", null);
     }
 
     @Operation(summary = "查看知识库文档", description = "按课程筛选；不传 courseId 返回全部")

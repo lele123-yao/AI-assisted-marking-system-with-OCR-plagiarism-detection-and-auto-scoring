@@ -49,7 +49,7 @@ public class MarkingReviewAgentService {
 
     private static final Logger log = LoggerFactory.getLogger(MarkingReviewAgentService.class);
 
-    /** 主 Agent 的输出协议，两处提示词共用，避免格式漂移 */
+    /** 评分结果的 JSON 结构，写进系统提示词，与 Function Calling 的最终 content 对应 */
     private static final String SCORE_JSON_HINT =
             "{\"score\": 数字, \"comment\": \"评分依据：①命中得分点及分值；②扣分点及分值；③改进建议\"}";
 
@@ -200,7 +200,8 @@ public class MarkingReviewAgentService {
     private String buildSystemPrompt(ExamQuestion question, BigDecimal fullScore) {
         return "你是一名高校阅卷复核 Agent，负责核验第 " + question.getQuestionNo()
                 + " 题（满分 " + plain(fullScore) + " 分）的评分。\n"
-                + "可用工具：\n" + toolRegistry.describe() + "\n"
+                + "你可以通过 Function Calling 直接调用工具查询真实数据，本次可用工具：\n"
+                + toolRegistry.describe() + "\n"
                 + "【强制约束】\n"
                 + "1. 只能依据工具返回的题干、参考答案、评分细则、考生作答和知识库内容作答，"
                 + "严禁使用你自己的记忆或常识补充评分点；\n"
@@ -213,11 +214,9 @@ public class MarkingReviewAgentService {
                 + "5. 如果工具查不到题目或评分细则，禁止编造得分点，直接输出 "
                 + "{\"score\": 0, \"comment\": \"资料不足，无法判定：<缺少什么资料>\"}；\n"
                 + "6. 如果学生确实未作答，可以给 0 分，并在评语中写明“未作答”，这不属于资料不足；\n"
-                + "7. 每次只调用一个工具，信息足够后立即收口；得分必须在 0 到满分之间。\n"
-                + "输出协议（严格 JSON，不要 markdown）：\n"
-                + "{\"thought\":\"简短思考\",\"action\":\"工具名\",\"actionInput\":{...}}\n"
-                + "或\n"
-                + "{\"thought\":\"核对完成\",\"finalAnswer\":" + SCORE_JSON_HINT + "}";
+                + "7. 信息足够后不要再调用工具，直接输出评分结果；得分必须在 0 到满分之间；\n"
+                + "8. 最终输出只能是评分 JSON（严格 JSON，不要 markdown、不要 thought/action 等字段）：\n"
+                + SCORE_JSON_HINT;
     }
 
     private String buildUserPrompt(Long answerId, Long questionId, ExamQuestion question,
